@@ -146,6 +146,45 @@ extension SettingsExport {
                 }.listRowBackground(
                     state.selectedCategories.isEmpty ? Color(.systemGray4) : Color(.systemBlue)
                 )
+
+                Section(
+                    header: Text("Sauvegarde complète du compte"),
+                    footer: Text("Exporte en un seul fichier JSON l’intégralité des réglages Trio, profils, alertes, fichiers OpenAPS/Nightscout, UserDefaults et toute la base CoreData (glycémies, bolus, basaux, glucides, décisions).")
+                ) {
+                    Button(action: {
+                        Task {
+                            let impactHeavy = UIImpactFeedbackGenerator(style: .heavy)
+                            impactHeavy.impactOccurred()
+
+                            switch await state.exportFullAccountBackup() {
+                            case let .success(fileURL):
+                                if FileManager.default.fileExists(atPath: fileURL.path) {
+                                    exportedFileURL = fileURL
+                                    showSettingsExport = true
+                                } else {
+                                    exportErrorMessage = "Backup file could not be found at: \(fileURL.path)"
+                                    showExportError = true
+                                }
+                            case let .failure(error):
+                                exportErrorMessage = error.localizedDescription
+                                showExportError = true
+                            }
+                        }
+                    }, label: {
+                        if state.isExporting {
+                            HStack {
+                                ProgressView().padding(.trailing, 10)
+                                Text("Export complet en cours...")
+                            }
+                        } else {
+                            Label("Exporter toutes les données & paramètres (JSON)", systemImage: "square.and.arrow.up.on.square")
+                        }
+                    })
+                    .disabled(state.isExporting)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .tint(.white)
+                }
+                .listRowBackground(state.isExporting ? Color(.systemGray4) : Color(.systemGreen))
             }
             .listSectionSpacing(sectionSpacing)
             .scrollContentBackground(.hidden).background(appState.trioBackgroundColor(for: colorScheme))

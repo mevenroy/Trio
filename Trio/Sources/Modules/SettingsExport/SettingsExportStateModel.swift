@@ -1374,6 +1374,237 @@ extension SettingsExport {
             await exportSettings(categories: selectedCategories)
         }
 
+        /// Exports EVERY account setting, OpenAPS/Trio JSON document, alert config, UserDefaults, and CoreData entity into a single JSON file.
+        func exportFullAccountBackup() async -> Result<URL, ExportError> {
+            debug(.settings, "Starting complete account data & settings JSON export...")
+            await MainActor.run { isExporting = true }
+            defer { Task { @MainActor in isExporting = false } }
+
+            let formatter = DateFormatter()
+            formatter.dateFormat = "yyyyMMdd_HHmmss"
+            let timestamp = formatter.string(from: Date())
+            let fileName = "TrioFullBackup_\(timestamp).json"
+
+            guard let documentsDirectory = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first else {
+                return .failure(.documentsDirectoryNotFound)
+            }
+            let fileURL = documentsDirectory.appendingPathComponent(fileName)
+            let isoFormatter = Self.makeISOFormatter()
+
+            var rootPayload: [String: Any] = [:]
+
+            // 1. Metadata
+            rootPayload["exportMetadata"] = [
+                "exportDate": isoFormatter.string(from: Date()),
+                "format": "TrioFullAccountBackup_v1",
+                "appVersion": versionNumber,
+                "buildNumber": buildNumber,
+                "branch": branch,
+                "bundleIdentifier": Bundle.main.bundleIdentifier ?? "unknown",
+                "osVersion": ProcessInfo.processInfo.operatingSystemVersionString
+            ]
+
+            // 2. Settings, Preferences & PumpSettings
+            rootPayload["trioSettings"] = Self.encodeToJSONObject(settingsManager.settings)
+            rootPayload["preferences"] = Self.encodeToJSONObject(settingsManager.preferences)
+            rootPayload["pumpSettings"] = Self.encodeToJSONObject(settingsManager.pumpSettings)
+
+            // 3. Therapy profiles from OpenAPS FileStorage
+            var therapyProfiles: [String: Any] = [:]
+            if let basal = storage.retrieve(OpenAPS.Settings.basalProfile, as: [BasalProfileEntry].self) {
+                therapyProfiles["basalProfile"] = Self.encodeToJSONObject(basal)
+            }
+            if let isf = storage.retrieve(OpenAPS.Settings.insulinSensitivities, as: InsulinSensitivities.self) {
+                therapyProfiles["insulinSensitivities"] = Self.encodeToJSONObject(isf)
+            }
+            if let cr = storage.retrieve(OpenAPS.Settings.carbRatios, as: CarbRatios.self) {
+                therapyProfiles["carbRatios"] = Self.encodeToJSONObject(cr)
+            }
+            if let targets = storage.retrieve(OpenAPS.Settings.bgTargets, as: BGTargets.self) {
+                therapyProfiles["bgTargets"] = Self.encodeToJSONObject(targets)
+            }
+            rootPayload["therapyProfiles"] = therapyProfiles
+
+            // 4. Alert Configurations (Glucose + Device Alerts)
+            let glucoseAlerts = await MainActor.run { GlucoseAlertsStore.shared.alerts }
+            let glucoseAlertConfig = await MainActor.run { GlucoseAlertsStore.shared.configuration }
+            let deviceAlertConfigs = await MainActor.run { DeviceAlertsStore.shared.configs }
+            let deviceAlertSnoozes = await MainActor.run { DeviceAlertsStore.shared.tierSnoozes }
+            rootPayload["alertSettings"] = [
+                "glucoseAlerts": Self.encodeToJSONObject(glucoseAlerts),
+                "glucoseAlertConfiguration": Self.encodeToJSONObject(glucoseAlertConfig),
+                "deviceAlertSeverityConfigs": Self.encodeToJSONObject(deviceAlertConfigs),
+                "deviceAlertTierSnoozes": Self.encodeToJSONObject(deviceAlertSnoozes)
+            ]
+
+            // 5. All JSON / config files under Documents/ (monitor, enact, settings, upload, etc.)
+            var documentsFiles: [String: Any] = [:]
+            if let enumerator = fileManager.enumerator(
+                at: documentsDirectory,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            ) {
+                let allURLs = (enumerator.allObjects as? [URL]) ?? []
+                for itemURL in allURLs {
+                    guard (try? itemURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+                    let name = itemURL.lastPathComponent
+                    if name.hasPrefix("TrioFullBackup_") || name.hasPrefix("TrioSettings_") { continue }
+                    let ext = itemURL.pathExtension.lowercased()
+                    if ext == "sqlite" || ext == "sqlite-wal" || ext == "sqlite-shm" { continue }
+
+                    let relativePath = itemURL.path
+                        .replacingOccurrences(of: documentsDirectory.path, with: "")
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+
+                    if let data = try? Data(contentsOf: itemURL) {
+                        if let parsed = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
+                            documentsFiles[relativePath] = Self.sanitizeJSONValue(parsed)
+                        } else if ext == "plist",
+                                  let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+                        {
+                            documentsFiles[relativePath] = Self.sanitizeJSONValue(plist)
+                        } else if let text = String(data: data, encoding: .utf8), data.count <= 2_000_000 {
+                            documentsFiles[relativePath] = text
+                        }
+                    }
+                }
+            }
+            rootPayload["documentsFiles"] = documentsFiles
+
+            // 6. UserDefaults (Standard + AppGroup)
+            var userDefaultsDump: [String: Any] = [:]
+            userDefaultsDump["standard"] = Self.sanitizeJSONValue(UserDefaults.standard.dictionaryRepresentation())
+            if let suiteName = Bundle.main.appGroupSuiteName,
+               let sharedDefaults = UserDefaults(suiteName: suiteName)
+            {
+                userDefaultsDump["appGroup_\(suiteName)"] = Self.sanitizeJSONValue(sharedDefaults.dictionaryRepresentation())
+            }
+            rootPayload["userDefaults"] = userDefaultsDump
+
+            // 7. Complete CoreData Snapshot (every entity & attribute in the persistent container)
+            let bgContext = CoreDataStack.shared.newTaskContext()
+            bgContext.name = "SettingsExport.fullAccountBackup"
+            let entityDescriptors: [(name: String, attributes: [String], toOneRels: [String])] =
+                CoreDataStack.shared.persistentContainer.managedObjectModel.entities.compactMap { entity in
+                    guard let name = entity.name else { return nil }
+                    let attributes = Array(entity.attributesByName.keys)
+                    let toOneRels = entity.relationshipsByName.compactMap { key, rel in
+                        rel.isToMany ? nil : key
+                    }
+                    return (name: name, attributes: attributes, toOneRels: toOneRels)
+                }
+
+            do {
+                let coreDataBytes: Data = try await bgContext.perform {
+                    var result: [String: [[String: Any]]] = [:]
+                    for descriptor in entityDescriptors {
+                        do {
+                            let request = NSFetchRequest<NSManagedObject>(entityName: descriptor.name)
+                            let objects = try bgContext.fetch(request)
+
+                            var serialized: [[String: Any]] = []
+                            serialized.reserveCapacity(objects.count)
+                            for obj in objects {
+                                var row: [String: Any] = [
+                                    "_objectID": obj.objectID.uriRepresentation().absoluteString
+                                ]
+                                for attr in descriptor.attributes {
+                                    row[attr] = Self.sanitizeJSONValue(obj.value(forKey: attr))
+                                }
+                                for rel in descriptor.toOneRels {
+                                    if let target = obj.value(forKey: rel) as? NSManagedObject {
+                                        row[rel + "_objectID"] = target.objectID.uriRepresentation().absoluteString
+                                    }
+                                }
+                                serialized.append(row)
+                            }
+                            result[descriptor.name] = serialized
+                        } catch {
+                            result[descriptor.name] = [["_error": error.localizedDescription]]
+                        }
+                    }
+                    return try JSONSerialization.data(withJSONObject: result, options: [])
+                }
+                if let coreDataObj = try? JSONSerialization.jsonObject(with: coreDataBytes, options: []) {
+                    rootPayload["coreData"] = coreDataObj
+                }
+            } catch {
+                return .failure(.unknown("Failed to export CoreData: \(error.localizedDescription)"))
+            }
+
+            // Write final JSON file
+            do {
+                let jsonData = try JSONSerialization.data(
+                    withJSONObject: rootPayload,
+                    options: [.prettyPrinted, .sortedKeys]
+                )
+                try jsonData.write(to: fileURL, options: [.atomic])
+                try? fileManager.setAttributes([
+                    .posixPermissions: 0o644,
+                    .extensionHidden: false
+                ], ofItemAtPath: fileURL.path)
+
+                info(.settings, "Full JSON account backup written (\(jsonData.count) bytes)")
+                return .success(fileURL)
+            } catch {
+                return .failure(.fileWriteError(error))
+            }
+        }
+
+        private static func makeISOFormatter() -> ISO8601DateFormatter {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return formatter
+        }
+
+        private static func encodeToJSONObject<T: Encodable>(_ value: T) -> Any {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            guard let data = try? encoder.encode(value),
+                  let obj = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+            else {
+                return String(describing: value)
+            }
+            return sanitizeJSONValue(obj)
+        }
+
+        private static func sanitizeJSONValue(_ value: Any?) -> Any {
+            guard let value else { return NSNull() }
+            switch value {
+            case is NSNull:
+                return NSNull()
+            case let str as String:
+                return str
+            case let bool as Bool:
+                return bool
+            case let decimal as Decimal:
+                return NSDecimalNumber(decimal: decimal).doubleValue.isFinite ? NSDecimalNumber(decimal: decimal) : NSNull()
+            case let num as NSNumber:
+                if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                    return num.boolValue
+                }
+                return num.doubleValue.isFinite ? num : num.stringValue
+            case let date as Date:
+                return makeISOFormatter().string(from: date)
+            case let data as Data:
+                return data.count <= 2_000_000 ? data.base64EncodedString() : "<Data \(data.count) bytes>"
+            case let uuid as UUID:
+                return uuid.uuidString
+            case let url as URL:
+                return url.absoluteString
+            case let array as [Any]:
+                return array.map { sanitizeJSONValue($0) }
+            case let dict as [AnyHashable: Any]:
+                var clean: [String: Any] = [:]
+                for (k, v) in dict {
+                    clean[String(describing: k)] = sanitizeJSONValue(v)
+                }
+                return clean
+            default:
+                return String(describing: value)
+            }
+        }
+
         /// Toggle all categories on or off
         func toggleAllCategories(_ enabled: Bool) {
             if enabled {

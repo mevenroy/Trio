@@ -94,3 +94,103 @@ struct BolusIntent: AppIntent {
         }
     }
 }
+
+struct MealAndAutoBolusIntent: AppIntent {
+    static var title = LocalizedStringResource("Meal & Auto Bolus")
+
+    static var description = IntentDescription(
+        .init("Logs a meal (default 48 g carbs) and automatically delivers Trio's calculated bolus with glucose safety checks.")
+    )
+
+    @Parameter(
+        title: LocalizedStringResource("Carbs (g)"),
+        description: LocalizedStringResource("Carbohydrate amount in grams"),
+        default: 48,
+        controlStyle: .field,
+        inclusiveRange: (lowerBound: 0, upperBound: 300)
+    ) var carbQuantity: Int
+
+    @Parameter(
+        title: LocalizedStringResource("Fat (g)"),
+        default: 0,
+        inclusiveRange: (lowerBound: 0, upperBound: 300)
+    ) var fatQuantity: Int
+
+    @Parameter(
+        title: LocalizedStringResource("Protein (g)"),
+        default: 0,
+        inclusiveRange: (lowerBound: 0, upperBound: 300)
+    ) var proteinQuantity: Int
+
+    @Parameter(
+        title: LocalizedStringResource("Minimum BG for Auto-Bolus (mg/dL)"),
+        description: LocalizedStringResource("Auto-bolus is cancelled if current glucose is below this threshold"),
+        default: 90,
+        inclusiveRange: (lowerBound: 70, upperBound: 200)
+    ) var minimumBG: Int
+
+    @Parameter(
+        title: LocalizedStringResource("Max Auto Bolus (U)"),
+        description: LocalizedStringResource("Safety cap for the automatic bolus"),
+        default: 6.5,
+        inclusiveRange: (lowerBound: 0.5, upperBound: 20)
+    ) var maxAutoBolus: Double
+
+    @Parameter(
+        title: LocalizedStringResource("Notes"),
+        description: LocalizedStringResource("Optional note")
+    ) var note: String?
+
+    @Parameter(
+        title: LocalizedStringResource("Confirm Before Applying"),
+        description: LocalizedStringResource("If toggled, asks for confirmation before logging carbs and bolusing."),
+        default: false
+    ) var confirmBeforeApplying: Bool
+
+    static var parameterSummary: some ParameterSummary {
+        When(\.$confirmBeforeApplying, .equalTo, true, {
+            Summary("Log \(\.$carbQuantity) g & confirm auto-bolus") {
+                \.$fatQuantity
+                \.$proteinQuantity
+                \.$minimumBG
+                \.$maxAutoBolus
+                \.$note
+                \.$confirmBeforeApplying
+            }
+        }, otherwise: {
+            Summary("Log \(\.$carbQuantity) g & deliver auto-bolus") {
+                \.$fatQuantity
+                \.$proteinQuantity
+                \.$minimumBG
+                \.$maxAutoBolus
+                \.$note
+                \.$confirmBeforeApplying
+            }
+        })
+    }
+
+    @MainActor func perform() async throws -> some ProvidesDialog {
+        if confirmBeforeApplying {
+            try await requestConfirmation(
+                result: .result(
+                    dialog: IntentDialog(
+                        stringLiteral: String(
+                            localized:
+                            "Log \(carbQuantity) g carbs and send calculated auto-bolus (min BG \(minimumBG) mg/dL, max \(maxAutoBolus.formatted()) U)?"
+                        )
+                    )
+                )
+            )
+        }
+
+        let resultMessage = try await BolusIntentRequest().mealAndAutoBolus(
+            carbs: carbQuantity,
+            fat: fatQuantity,
+            protein: proteinQuantity,
+            note: note,
+            minimumBG: minimumBG,
+            maxAutoBolus: maxAutoBolus
+        )
+        return .result(dialog: IntentDialog(stringLiteral: resultMessage))
+    }
+}

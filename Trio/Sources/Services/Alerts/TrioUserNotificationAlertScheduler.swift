@@ -20,9 +20,35 @@ final class TrioUserNotificationAlertScheduler {
     /// overlap into one very loud alarm.
     func schedule(_ alert: Alert, muted: Bool, soundURL: URL?, silenced: Bool = false) {
         let request = makeRequest(alert: alert, muted: muted, soundURL: soundURL, silenced: silenced)
-        notificationCenter.add(request) { error in
-            if let error = error {
-                warning(.alerts, "Scheduling alert notification \(alert.identifier.value) failed", error: error)
+        notificationCenter.add(request) { [weak self] error in
+            guard let error else { return }
+            warning(
+                .alerts,
+                "Scheduling alert notification \(alert.identifier.value) failed — retrying as standard notification",
+                error: error
+            )
+            guard let self else { return }
+            // Sideloaded / AltStore / Sideloadly builds without time-sensitive or critical entitlements
+            // can reject non-active interruption levels or custom critical sounds. Retry as standard `.active`
+            // notification so the alert is never silently dropped.
+            let fallbackContent = UNMutableNotificationContent()
+            fallbackContent.title = request.content.title
+            fallbackContent.body = request.content.body
+            fallbackContent.threadIdentifier = request.content.threadIdentifier
+            fallbackContent.userInfo = request.content.userInfo
+            fallbackContent.interruptionLevel = .active
+            fallbackContent.sound = (muted || silenced) ? nil : .default
+            fallbackContent.categoryIdentifier = NotificationCategoryIdentifier.trioAlert.rawValue
+
+            let fallbackRequest = UNNotificationRequest(
+                identifier: request.identifier,
+                content: fallbackContent,
+                trigger: request.trigger
+            )
+            self.notificationCenter.add(fallbackRequest) { retryError in
+                if let retryError {
+                    warning(.alerts, "Fallback alert notification \(alert.identifier.value) also failed", error: retryError)
+                }
             }
         }
     }

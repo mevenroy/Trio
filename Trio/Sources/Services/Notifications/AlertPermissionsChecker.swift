@@ -37,7 +37,8 @@ public class AlertPermissionsChecker: ObservableObject, Injectable {
     private func check(then completion: (() -> Void)? = nil) {
         UNUserNotificationCenter.current().getNotificationSettings { settings in
             DispatchQueue.main.async {
-                self.notificationsDisabled = settings.alertSetting == .disabled
+                let notAuthorized = settings.authorizationStatus == .denied || settings.authorizationStatus == .notDetermined
+                self.notificationsDisabled = notAuthorized || settings.alertSetting == .disabled
                 completion?()
             }
         }

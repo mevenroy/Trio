@@ -58,6 +58,23 @@ final class BaseUserNotificationsManager: NSObject, UserNotificationsManager, In
         clearLegacyCarbsRequiredNotification()
         clearLegacyLoopNotifications()
         subscribeGlucoseUpdates()
+        ensureNotificationPermissionsOnLaunch()
+    }
+
+    private func ensureNotificationPermissionsOnLaunch() {
+        notificationCenter.getNotificationSettings { [weak self] settings in
+            guard let self else { return }
+            if settings.authorizationStatus == .notDetermined {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                    self.requestNotificationPermissions { _ in
+                        self.alertPermissionsChecker.checkNow()
+                    }
+                    Task {
+                        await CriticalAlertAlarmScheduler.requestAuthorization()
+                    }
+                }
+            }
+        }
     }
 
     private func configureNotificationCategories() {
@@ -167,13 +184,13 @@ final class BaseUserNotificationsManager: NSObject, UserNotificationsManager, In
     /// `TrioAlertManager` based on the user-configured `[GlucoseAlert]` list).
     @MainActor private func updateGlucoseBadge() async {
         do {
-            addAppBadge(glucose: nil)
             let glucoseIDs = try await fetchGlucoseIDs()
             let latest = try glucoseIDs.compactMap { id in
                 try viewContext.existingObject(with: id) as? GlucoseStored
             }.first?.glucose
             addAppBadge(glucose: latest.map { Int($0) })
         } catch {
+            addAppBadge(glucose: nil)
             warning(.alerts, "Updating glucose app badge failed", error: error)
         }
     }
@@ -191,11 +208,11 @@ final class BaseUserNotificationsManager: NSObject, UserNotificationsManager, In
         notificationCenter.requestAuthorization(options: [.badge, .sound, .alert]) { granted, error in
             if granted {
                 info(.alerts, "Notification permission granted")
-                DispatchQueue.main.async {
-                    completion(granted)
-                }
             } else {
                 warning(.alerts, "Notification permission not granted", error: error)
+            }
+            DispatchQueue.main.async {
+                completion(granted)
             }
         }
     }
