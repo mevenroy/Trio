@@ -68,6 +68,7 @@ jobs:
             -destination "generic/platform=iOS" \
             -derivedDataPath build_output \
             -jobs $(sysctl -n hw.logicalcpu) \
+            -enableThreadSanitizer NO \
             ARCHS=arm64 \
             DEBUG_INFORMATION_FORMAT=dwarf \
             CODE_SIGNING_ALLOWED=NO \
