@@ -31,7 +31,7 @@ jobs:
       - name: Checkout Repo for building
         uses: actions/checkout@v5
         with:
-          token: ${{ secrets.GH_PAT || github.token }}
+          token: ${{ github.token }}
           submodules: recursive
           ref: ${{ env.TARGET_BRANCH }}
 
