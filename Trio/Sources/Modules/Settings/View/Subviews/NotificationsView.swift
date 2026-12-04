@@ -8,15 +8,19 @@ import Foundation
 import LoopKitUI
 import SwiftUI
 import Swinject
+import UserNotifications
 
 struct NotificationsView: BaseView {
     let resolver: Resolver
 
     @ObservedObject var state: Settings.StateModel
+    @ObservedObject private var glucoseAlertsStore = GlucoseAlertsStore.shared
     @State var notificationsDisabled = false
     @State var showAlert = false
     @State private var showSnoozeSheet = false
     @State private var shouldDisplayHint: Bool = false
+    @State private var authorizationStatusText: String = "…"
+    @State private var testResultMessage: String?
     @State var hintDetent = PresentationDetent.large
     @State var selectedVerboseHint: AnyView? = AnyView(
         VStack(alignment: .leading, spacing: 10) {
@@ -54,8 +58,34 @@ struct NotificationsView: BaseView {
 
             Section(
                 header: Text("Manage iOS Preferences"),
+                footer: testResultMessage.map { Text($0) },
                 content: {
                     notificationsEnabledStatus
+
+                    HStack {
+                        Text("Statut iOS")
+                        Spacer()
+                        Text(authorizationStatusText)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Toggle(isOn: $glucoseAlertsStore.configuration.forceTrioAlertsWhenCGMProvidesOwn) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Forcer les alertes glycémie Trio")
+                            Text("Active les notifications Trio même si Dexcom G7 / xDrip est utilisé")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Button {
+                        requestOrTestNotification()
+                    } label: {
+                        HStack {
+                            Image(systemName: "bell.badge.fill").foregroundStyle(.tint)
+                            Text("Autoriser & Tester une notification (2 s)")
+                        }
+                    }
 
                     manageNotifications
                 }
@@ -87,6 +117,9 @@ struct NotificationsView: BaseView {
             ).listRowBackground(Color.chart)
         }
         .listSectionSpacing(sectionSpacing)
+        .onAppear {
+            refreshNotificationStatus()
+        }
         .onReceive(
             resolver.resolve(AlertPermissionsChecker.self)!.$notificationsDisabled,
             perform: {
@@ -159,6 +192,73 @@ extension NotificationsView {
             Text(String(localized: "Notifications", comment: "Notifications Status text"))
             Spacer()
             onOff(!notificationsDisabled)
+        }
+    }
+
+    private func refreshNotificationStatus() {
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            DispatchQueue.main.async {
+                switch settings.authorizationStatus {
+                case .authorized: authorizationStatusText = "Autorisées"
+                case .provisional: authorizationStatusText = "Provisoires"
+                case .ephemeral: authorizationStatusText = "Éphémères"
+                case .denied: authorizationStatusText = "Refusées dans Réglages iOS"
+                case .notDetermined: authorizationStatusText = "Non demandées"
+                @unknown default: authorizationStatusText = "Inconnu"
+                }
+                notificationsDisabled = settings.authorizationStatus == .denied ||
+                    settings.authorizationStatus == .notDetermined ||
+                    settings.alertSetting == .disabled
+            }
+        }
+    }
+
+    private func requestOrTestNotification() {
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            if settings.authorizationStatus == .notDetermined {
+                resolver.resolve(UserNotificationsManager.self)?.requestNotificationPermissions { granted in
+                    Task { await CriticalAlertAlarmScheduler.requestAuthorization() }
+                    refreshNotificationStatus()
+                    if granted {
+                        scheduleTestNotification()
+                    } else {
+                        testResultMessage = "Permission refusée. Ouvre Réglages iOS > Trio > Notifications."
+                    }
+                }
+            } else if settings.authorizationStatus == .denied || settings.alertSetting == .disabled {
+                DispatchQueue.main.async {
+                    testResultMessage = "Les notifications sont bloquées dans Réglages iOS > Trio > Notifications."
+                    showAlert = true
+                }
+            } else {
+                scheduleTestNotification()
+            }
+        }
+    }
+
+    private func scheduleTestNotification() {
+        let content = UNMutableNotificationContent()
+        content.title = "Test Trio Notifications"
+        content.body = "Les notifications et sons Trio fonctionnent correctement."
+        content.sound = .default
+        content.interruptionLevel = .active
+
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 2, repeats: false)
+        let request = UNNotificationRequest(
+            identifier: "Trio.testNotification.\(UUID().uuidString)",
+            content: content,
+            trigger: trigger
+        )
+        UNUserNotificationCenter.current().add(request) { error in
+            DispatchQueue.main.async {
+                if let error {
+                    testResultMessage = "Erreur iOS : \(error.localizedDescription)"
+                } else {
+                    testResultMessage = "Notification test programmée dans 2 secondes !"
+                }
+                refreshNotificationStatus()
+            }
         }
     }
 }

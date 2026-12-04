@@ -13,6 +13,15 @@ struct AppShortcuts: AppShortcutsProvider {
             systemImageName: "syringe.fill"
         )
         AppShortcut(
+            intent: MealAndAutoBolusIntent(),
+            phrases: [
+                "\(.applicationName) meal and auto bolus",
+                "Log meal and auto bolus in \(.applicationName)"
+            ],
+            shortTitle: "Meal & Auto Bolus",
+            systemImageName: "fork.knife.circle.fill"
+        )
+        AppShortcut(
             intent: ApplyTempPresetIntent(),
             phrases: [
                 "Activate \(.applicationName) temporary target ?",
