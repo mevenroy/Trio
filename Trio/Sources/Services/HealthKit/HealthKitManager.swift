@@ -6,6 +6,28 @@ import LoopKit
 import LoopKitUI
 import Swinject
 
+struct HealthActivitySnapshot: Sendable, Equatable {
+    let stepsLast30Min: Double
+    let stepsLast120Min: Double
+    let activeKcalLast60Min: Double
+    let latestHeartRateBPM: Double?
+    let isWorkoutActiveOrRecent: Bool
+    let fetchedAt: Date
+
+    static let empty = HealthActivitySnapshot(
+        stepsLast30Min: 0,
+        stepsLast120Min: 0,
+        activeKcalLast60Min: 0,
+        latestHeartRateBPM: nil,
+        isWorkoutActiveOrRecent: false,
+        fetchedAt: .distantPast
+    )
+
+    var isExerciseActive: Bool {
+        isWorkoutActiveOrRecent || stepsLast30Min >= 900 || activeKcalLast60Min >= 35
+    }
+}
+
 protocol HealthKitManager {
     /// Check all needed permissions
     /// Return false if one or more permissions are deny or not choosen
@@ -16,6 +38,8 @@ protocol HealthKitManager {
     func requestPermission() async throws -> Bool
     /// Checks whether permissions are granted for Trio to write to Health
     func checkWriteToHealthPermissions(objectTypeToHealthStore: HKObjectType) -> Bool
+    /// Fetches recent activity context (steps, calories, heart rate, workouts) from Apple Health / Watch
+    func fetchActivitySnapshot() async -> HealthActivitySnapshot
     /// Save blood glucose to Health store
     func uploadGlucose() async
     /// Save carbs to Health store
@@ -30,10 +54,27 @@ protocol HealthKitManager {
     func deleteInsulin(syncID: String) async
 }
 
+extension HealthKitManager {
+    func fetchActivitySnapshot() async -> HealthActivitySnapshot {
+        .empty
+    }
+}
+
 public enum AppleHealthConfig {
     // unwraped HKObjects
     static var writePermissions: Set<HKSampleType> {
         Set([healthBGObject, healthCarbObject, healthFatObject, healthProteinObject, healthInsulinObject].compactMap { $0 }) }
+
+    static var readPermissions: Set<HKObjectType> {
+        Set(
+            [
+                healthStepsObject,
+                healthHeartRateObject,
+                healthActiveEnergyObject,
+                HKObjectType.workoutType()
+            ].compactMap { $0 }
+        )
+    }
 
     // link to object in HealthKit
     static let healthBGObject = HKObjectType.quantityType(forIdentifier: .bloodGlucose)
@@ -41,6 +82,9 @@ public enum AppleHealthConfig {
     static let healthFatObject = HKObjectType.quantityType(forIdentifier: .dietaryFatTotal)
     static let healthProteinObject = HKObjectType.quantityType(forIdentifier: .dietaryProtein)
     static let healthInsulinObject = HKObjectType.quantityType(forIdentifier: .insulinDelivery)
+    static let healthStepsObject = HKObjectType.quantityType(forIdentifier: .stepCount)
+    static let healthHeartRateObject = HKObjectType.quantityType(forIdentifier: .heartRate)
+    static let healthActiveEnergyObject = HKObjectType.quantityType(forIdentifier: .activeEnergyBurned)
 
     // MetaDataKey of Trio data in HealthStore
     static let TrioInsulinType = "Trio Insulin Type"
@@ -175,7 +219,7 @@ final class BaseHealthKitManager: HealthKitManager, Injectable {
         return try await withCheckedThrowingContinuation { continuation in
             healthKitStore.requestAuthorization(
                 toShare: AppleHealthConfig.writePermissions,
-                read: nil
+                read: AppleHealthConfig.readPermissions
             ) { status, error in
                 if let error = error {
                     continuation.resume(throwing: error)
@@ -183,6 +227,102 @@ final class BaseHealthKitManager: HealthKitManager, Injectable {
                     continuation.resume(returning: status)
                 }
             }
+        }
+    }
+
+    private var cachedActivitySnapshot: HealthActivitySnapshot = .empty
+
+    func fetchActivitySnapshot() async -> HealthActivitySnapshot {
+        guard isAvailableOnCurrentDevice, settingsManager.settings.useAppleHealth else {
+            return .empty
+        }
+        let now = Date()
+        if now.timeIntervalSince(cachedActivitySnapshot.fetchedAt) < 90 {
+            return cachedActivitySnapshot
+        }
+
+        async let steps30 = sumQuantity(
+            type: AppleHealthConfig.healthStepsObject,
+            unit: .count(),
+            since: now.addingTimeInterval(-30 * 60),
+            to: now
+        )
+        async let steps120 = sumQuantity(
+            type: AppleHealthConfig.healthStepsObject,
+            unit: .count(),
+            since: now.addingTimeInterval(-120 * 60),
+            to: now
+        )
+        async let kcal60 = sumQuantity(
+            type: AppleHealthConfig.healthActiveEnergyObject,
+            unit: .kilocalorie(),
+            since: now.addingTimeInterval(-60 * 60),
+            to: now
+        )
+        async let hr = latestHeartRate(since: now.addingTimeInterval(-30 * 60))
+        async let workoutRecent = hasRecentWorkout(since: now.addingTimeInterval(-60 * 60))
+
+        let snapshot = HealthActivitySnapshot(
+            stepsLast30Min: await steps30,
+            stepsLast120Min: await steps120,
+            activeKcalLast60Min: await kcal60,
+            latestHeartRateBPM: await hr,
+            isWorkoutActiveOrRecent: await workoutRecent,
+            fetchedAt: now
+        )
+        cachedActivitySnapshot = snapshot
+        return snapshot
+    }
+
+    private func sumQuantity(type: HKQuantityType?, unit: HKUnit, since: Date, to end: Date) async -> Double {
+        guard let type else { return 0 }
+        let predicate = HKQuery.predicateForSamples(withStart: since, end: end, options: .strictStartDate)
+        return await withCheckedContinuation { continuation in
+            let query = HKStatisticsQuery(
+                quantityType: type,
+                quantitySamplePredicate: predicate,
+                options: .cumulativeSum
+            ) { _, result, _ in
+                let value = result?.sumQuantity()?.doubleValue(for: unit) ?? 0
+                continuation.resume(returning: max(0, value))
+            }
+            healthKitStore.execute(query)
+        }
+    }
+
+    private func latestHeartRate(since: Date) async -> Double? {
+        guard let type = AppleHealthConfig.healthHeartRateObject else { return nil }
+        let predicate = HKQuery.predicateForSamples(withStart: since, end: Date(), options: .strictStartDate)
+        let sort = NSSortDescriptor(key: HKSampleSortIdentifierEndDate, ascending: false)
+        return await withCheckedContinuation { continuation in
+            let query = HKSampleQuery(
+                sampleType: type,
+                predicate: predicate,
+                limit: 1,
+                sortDescriptors: [sort]
+            ) { _, samples, _ in
+                let bpm = (samples?.first as? HKQuantitySample)?
+                    .quantity
+                    .doubleValue(for: HKUnit.count().unitDivided(by: .minute()))
+                continuation.resume(returning: bpm)
+            }
+            healthKitStore.execute(query)
+        }
+    }
+
+    private func hasRecentWorkout(since: Date) async -> Bool {
+        let predicate = HKQuery.predicateForSamples(withStart: since, end: Date(), options: .strictEndDate)
+        let sort = NSSortDescriptor(key: HKSampleSortIdentifierEndDate, ascending: false)
+        return await withCheckedContinuation { continuation in
+            let query = HKSampleQuery(
+                sampleType: HKObjectType.workoutType(),
+                predicate: predicate,
+                limit: 1,
+                sortDescriptors: [sort]
+            ) { _, samples, _ in
+                continuation.resume(returning: (samples?.isEmpty == false))
+            }
+            healthKitStore.execute(query)
         }
     }
 

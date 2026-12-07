@@ -110,10 +110,25 @@ struct GlucoseChartView: View {
         }
     }
 
+    private var aiForecastPoints: [ForecastLinePoint] {
+        guard !state.aiForecastLine.isEmpty,
+              let anchorDate = state.aiAnchorDate ?? state.forecastStartDate
+        else { return [] }
+
+        return state.aiForecastLine.enumerated().map { idx, val in
+            ForecastLinePoint(
+                type: "ai",
+                date: anchorDate.addingTimeInterval(TimeInterval(idx * 300)),
+                value: val
+            )
+        }
+    }
+
     private var yAxisBounds: (min: Double, max: Double)? {
         let values = filteredValues.map(\.glucose) +
             forecastConePoints.flatMap { [$0.min, $0.max] } +
-            forecastLinePoints.map(\.value)
+            forecastLinePoints.map(\.value) +
+            aiForecastPoints.map(\.value)
 
         guard let minValue = values.min(),
               let maxValue = values.max()
@@ -163,6 +178,17 @@ struct GlucoseChartView: View {
                         )
                         .foregroundStyle(reading.color)
                         .symbolSize(glucosePointSize)
+                    }
+
+                    if !aiForecastPoints.isEmpty {
+                        ForEach(aiForecastPoints) { pt in
+                            LineMark(
+                                x: .value("Time", pt.date),
+                                y: .value("AI Forecast", pt.value)
+                            )
+                            .foregroundStyle(Color.cyan)
+                            .lineStyle(StrokeStyle(lineWidth: 2, dash: [4, 2]))
+                        }
                     }
 
                     if state.showForecast {

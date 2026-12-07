@@ -93,4 +93,13 @@ enum WatchMessageKeys {
     static let forecastConeMin = "forecastConeMin"
     static let forecastConeMax = "forecastConeMax"
     static let forecastLines = "forecastLines"
+
+    // AI Closed-Loop Forecast + Apple Health Activity
+    static let aiAnchorDate = "aiAnchorDate"
+    static let aiForecastLine = "aiForecastLine"
+    static let aiPred30 = "aiPred30"
+    static let aiPred60 = "aiPred60"
+    static let aiConfidenceMargin = "aiConfidenceMargin"
+    static let aiConfidenceLevel = "aiConfidenceLevel"
+    static let aiActivitySteps30m = "aiActivitySteps30m"
 }

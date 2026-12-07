@@ -47,6 +47,7 @@ final class BaseWatchManager: NSObject, WCSessionDelegate, Injectable, WatchMana
     @Injected() private var iobService: IOBService!
     @Injected() private var notificationsManager: UserNotificationsManager!
     @Injected() private var fetchGlucoseManager: FetchGlucoseManager!
+    @Injected() private var aiPredictionService: ClosedLoopAIPredictionService!
 
     private var units: GlucoseUnits = .mgdL
     private var glucoseColorScheme: GlucoseColorScheme = .staticColor
@@ -214,6 +215,7 @@ final class BaseWatchManager: NSObject, WCSessionDelegate, Injectable, WatchMana
             let determinationIds = try await determinationStorage.fetchLastDeterminationObjectID(
                 predicate: NSPredicate.predicateFor30MinAgoForDetermination
             )
+            let aiPrediction = await aiPredictionService.refreshPrediction()
             let overridePresetIds = try await overrideStorage.fetchForOverridePresets()
             let tempTargetPresetIds = try await tempTargetStorage.fetchForTempTargetPresets()
             // Per build: the target follows the time.
@@ -481,6 +483,22 @@ final class BaseWatchManager: NSObject, WCSessionDelegate, Injectable, WatchMana
                     watchState.forecastLines = [:]
                 }
 
+                if let aiPrediction {
+                    func toUserUnit(_ mgDL: Double) -> Double {
+                        self.units == .mgdL
+                            ? mgDL
+                            : Double(truncating: Decimal(mgDL).asMmolL as NSNumber)
+                    }
+
+                    watchState.aiAnchorDate = aiPrediction.anchorDate
+                    watchState.aiForecastLine = aiPrediction.interpolated5MinDateValues.prefix(24).map { toUserUnit($0.mgDL) }
+                    watchState.aiPred30 = aiPrediction.predicted(atMinutes: 30).map(toUserUnit)
+                    watchState.aiPred60 = aiPrediction.predicted(atMinutes: 60).map(toUserUnit)
+                    watchState.aiConfidenceMargin = toUserUnit(Double(aiPrediction.confidence.margin30mMgDL))
+                    watchState.aiConfidenceLevel = aiPrediction.confidence.level.rawValue
+                    watchState.aiActivitySteps30m = Int(aiPrediction.activity.stepsLast30Min.rounded())
+                }
+
                 debug(
                     .watch,
                     "Watch state built: glucose \(watchState.currentGlucose ?? "none"), trend \(watchState.trend ?? "none"), delta \(watchState.delta ?? "none"), \(watchState.glucoseValues.count) readings"
@@ -633,6 +651,26 @@ final class BaseWatchManager: NSObject, WCSessionDelegate, Injectable, WatchMana
         dictionary[WatchMessageKeys.glucoseRangeHigh] = NSDecimalNumber(decimal: state.glucoseRangeHigh).doubleValue
         dictionary[WatchMessageKeys.glucoseRangeTarget] = NSDecimalNumber(decimal: state.glucoseRangeTarget).doubleValue
         dictionary[WatchMessageKeys.glucoseColorScheme] = state.glucoseColorScheme
+
+        if let aiAnchor = state.aiAnchorDate?.timeIntervalSince1970 {
+            dictionary[WatchMessageKeys.aiAnchorDate] = aiAnchor
+        }
+        if !state.aiForecastLine.isEmpty {
+            dictionary[WatchMessageKeys.aiForecastLine] = state.aiForecastLine
+        }
+        if let aiPred30 = state.aiPred30 {
+            dictionary[WatchMessageKeys.aiPred30] = aiPred30
+        }
+        if let aiPred60 = state.aiPred60 {
+            dictionary[WatchMessageKeys.aiPred60] = aiPred60
+        }
+        if let aiMargin = state.aiConfidenceMargin {
+            dictionary[WatchMessageKeys.aiConfidenceMargin] = aiMargin
+        }
+        if let aiLevel = state.aiConfidenceLevel {
+            dictionary[WatchMessageKeys.aiConfidenceLevel] = aiLevel
+        }
+        dictionary[WatchMessageKeys.aiActivitySteps30m] = state.aiActivitySteps30m
         // the phone's glucose alarms, for the watch's own readings: the highest low, the lowest high that is on
         let alerts = GlucoseAlertsStore.shared.alerts
         func thresholds(_ type: GlucoseAlertType) -> [Double] {

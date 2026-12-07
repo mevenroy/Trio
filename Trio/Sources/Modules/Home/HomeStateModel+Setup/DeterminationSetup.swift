@@ -32,6 +32,7 @@ extension Home.StateModel {
             guard !Task.isCancelled else { return }
             updateEnactedDeterminationFromController()
             await updateForecastData()
+            scheduleAIPredictionRefresh()
         }
     }
 

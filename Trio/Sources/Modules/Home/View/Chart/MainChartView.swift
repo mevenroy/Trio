@@ -969,6 +969,10 @@ extension MainChartCanvas {
                 lastDeterminationDate: state.determinationsFromPersistence.first?.deliverAt ?? .distantPast
             )
 
+            if let aiPrediction = state.aiPrediction {
+                aiPredictionOverlay(aiPrediction)
+            }
+
             GlucoseChartView(
                 glucoseData: glucose,
                 units: state.units,
@@ -991,6 +995,38 @@ extension MainChartCanvas {
             "zt": Color.zt,
             "cob": Color.orange
         ])
+    }
+
+    @ChartContentBuilder
+    private func aiPredictionOverlay(_ prediction: ClosedLoopAIPrediction) -> some ChartContent {
+        let points = prediction.interpolated5MinDateValues.filter { $0.date >= windowStart && $0.date <= windowEnd }
+        let upperCap = glucoseYDomain.upperBound
+        let lowerCap = glucoseYDomain.lowerBound
+
+        ForEach(Array(points.enumerated()), id: \.offset) { _, pt in
+            let yMid = units == .mmolL ? Decimal(pt.mgDL).asMmolL : Decimal(pt.mgDL)
+            let yLow = units == .mmolL ? Decimal(pt.lowMgDL).asMmolL : Decimal(pt.lowMgDL)
+            let yHigh = units == .mmolL ? Decimal(pt.highMgDL).asMmolL : Decimal(pt.highMgDL)
+            let clampedLow = min(max(yLow, lowerCap), upperCap)
+            let clampedHigh = min(max(yHigh, clampedLow), upperCap)
+            let clampedMid = min(max(yMid, lowerCap), upperCap)
+
+            AreaMark(
+                x: .value("Time", pt.date),
+                yStart: .value("AI Low", clampedLow),
+                yEnd: .value("AI High", clampedHigh)
+            )
+            .foregroundStyle(Color.cyan.opacity(0.14))
+            .interpolationMethod(.catmullRom)
+
+            LineMark(
+                x: .value("Time", pt.date),
+                y: .value("AI Forecast", clampedMid)
+            )
+            .foregroundStyle(Color.cyan)
+            .lineStyle(StrokeStyle(lineWidth: 2.2, dash: [6, 3]))
+            .interpolationMethod(.catmullRom)
+        }
     }
 }
 

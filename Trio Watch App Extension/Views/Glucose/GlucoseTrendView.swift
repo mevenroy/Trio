@@ -149,6 +149,35 @@ struct GlucoseTrendView: View {
 
             Spacer()
 
+            if let aiPred = state.aiPred30 {
+                let dotColor: Color = switch state.aiConfidenceLevel {
+                case "high": .green
+                case "medium": .orange
+                case "low": .red
+                default: .cyan
+                }
+                let isMmol = state.units == .mmolL || state.glucoseRange.isMmol
+                let predText = isMmol ? String(format: "%.1f", aiPred) : "\(Int(aiPred.rounded()))"
+                let marginText = state.aiConfidenceMargin.map {
+                    isMmol ? String(format: "±%.1f", $0) : "±\(Int($0.rounded()))"
+                } ?? ""
+
+                HStack(spacing: 4) {
+                    Circle().fill(dotColor).frame(width: 6, height: 6)
+                    Text("IA \(predText) \(marginText)")
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                    if state.aiActivitySteps30m >= 400 {
+                        Image(systemName: "figure.walk")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.orange)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+                .background(Color.cyan.opacity(0.16), in: Capsule())
+            }
+
             if isReadingDirectly {
                 directReadingStatus
             } else {

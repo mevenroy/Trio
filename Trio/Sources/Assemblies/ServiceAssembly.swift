@@ -27,6 +27,8 @@ final class ServiceAssembly: Assembly {
             }
         }
         container.register(IOBService.self) { r in BaseIOBService(resolver: r) }
+        container.register(ClosedLoopAIPredictionService.self) { r in BaseClosedLoopAIPredictionService(resolver: r) }
+            .inObjectScope(.container)
         container.register(MealTimeReminderService.self) { r in BaseMealTimeReminderService(resolver: r) }
             .inObjectScope(.container)
         container.register(BolusSafetyValidator.self) { r in BaseBolusSafetyValidator(resolver: r) }

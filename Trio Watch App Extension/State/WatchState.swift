@@ -78,6 +78,14 @@ import WidgetKit
     var forecastConeMax: [Double] = []
     var forecastLines: [String: [Double]] = [:] // "iob" / "cob" / "uam" / "zt" -> values
 
+    var aiAnchorDate: Date?
+    var aiForecastLine: [Double] = []
+    var aiPred30: Double?
+    var aiPred60: Double?
+    var aiConfidenceMargin: Double?
+    var aiConfidenceLevel: String?
+    var aiActivitySteps30m: Int = 0
+
     // Acknowlegement handling
     var showCommsAnimation: Bool = false
     var showAcknowledgmentBanner: Bool = false
@@ -861,6 +869,20 @@ import WidgetKit
             forecastConeMin = forecastPayload[WatchMessageKeys.forecastConeMin] as? [Double] ?? []
             forecastConeMax = forecastPayload[WatchMessageKeys.forecastConeMax] as? [Double] ?? []
             forecastLines = forecastPayload[WatchMessageKeys.forecastLines] as? [String: [Double]] ?? [:]
+        }
+
+        if let aiAnchorTs = message[WatchMessageKeys.aiAnchorDate] as? TimeInterval {
+            aiAnchorDate = Date(timeIntervalSince1970: aiAnchorTs)
+        }
+        if let aiLine = message[WatchMessageKeys.aiForecastLine] as? [Double] {
+            aiForecastLine = aiLine
+        }
+        aiPred30 = message[WatchMessageKeys.aiPred30] as? Double
+        aiPred60 = message[WatchMessageKeys.aiPred60] as? Double
+        aiConfidenceMargin = message[WatchMessageKeys.aiConfidenceMargin] as? Double
+        aiConfidenceLevel = message[WatchMessageKeys.aiConfidenceLevel] as? String
+        if let steps = message[WatchMessageKeys.aiActivitySteps30m] as? Int {
+            aiActivitySteps30m = steps
         }
 
         if let critical = message[WatchMessageKeys.useCriticalAlertsWatch] as? Bool, critical != useCriticalAlerts {

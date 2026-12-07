@@ -100,6 +100,10 @@ extension Home {
                 chartInfoButton
                     .offset(x: 0, y: -18)
             }
+            .overlay(alignment: .bottomLeading) {
+                aiForecastPillButton
+                    .offset(x: 12, y: -18)
+            }
             .overlay(alignment: .topLeading) {
                 if let profileName = state.activeTherapyProfileName {
                     HStack(spacing: 3) {
@@ -174,6 +178,59 @@ extension Home {
 
         private func basalRateAccessibilityLabel(_ rate: Decimal) -> String {
             rate.formatted(.insulin) + " " + UnitSpelling.spoken("U/hr")
+        }
+
+        @ViewBuilder private var aiForecastPillButton: some View {
+            Button {
+                state.isAIPredictionPresented = true
+            } label: {
+                if let pred = state.aiPrediction, let p30 = pred.predicted(atMinutes: 30) {
+                    let dotColor: Color = switch pred.confidence.level {
+                    case .high: .green
+                    case .medium: .orange
+                    case .low: .red
+                    }
+                    let valText = state.units == .mmolL
+                        ? String(format: "%.1f", NSDecimalNumber(decimal: Decimal(p30).asMmolL).doubleValue)
+                        : "\(Int(p30.rounded()))"
+                    let marginText = state.units == .mmolL
+                        ? String(format: "±%.1f", NSDecimalNumber(decimal: Decimal(pred.confidence.margin30mMgDL).asMmolL).doubleValue)
+                        : "±\(pred.confidence.margin30mMgDL)"
+
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 7, height: 7)
+                        Text("IA \(valText) · \(marginText)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .fontDesign(.rounded)
+                            .monospacedDigit()
+                        if pred.activity.isExerciseActive {
+                            Image(systemName: "figure.walk")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .glassMaterialFill(Capsule())
+                } else {
+                    HStack(spacing: 5) {
+                        Image(systemName: "waveform.path.ecg")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("IA")
+                            .font(.system(size: 12, weight: .semibold))
+                            .fontDesign(.rounded)
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .glassMaterialFill(Capsule())
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text("Prédiction IA Boucle Fermée"))
         }
 
         @ViewBuilder private var chartInfoButton: some View {
@@ -296,6 +353,9 @@ extension Home {
             }
             .sheet(isPresented: $state.isLegendPresented) {
                 ChartLegendView(state: state)
+            }
+            .sheet(isPresented: $state.isAIPredictionPresented) {
+                ClosedLoopAIPredictionSheet(state: state)
             }
             .sheet(isPresented: $showSnoozeSheet) {
                 SnoozeAlertsSheetView(resolver: resolver, isPresented: $showSnoozeSheet)

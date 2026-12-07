@@ -32,6 +32,8 @@ extension Home {
         @ObservationIgnored @Injected() var therapyProfileManager: TherapyProfileManager!
         @ObservationIgnored @Injected() var iobService: IOBService!
         @ObservationIgnored @Injected() var mealTimeReminderService: MealTimeReminderService!
+        @ObservationIgnored @Injected() var aiPredictionService: ClosedLoopAIPredictionService!
+        @ObservationIgnored @Injected() var healthKitManager: HealthKitManager!
         @ObservationIgnored @Injected() var fileStorage: FileStorage!
         @ObservationIgnored @Injected() var unlockmanager: UnlockManager!
 
@@ -110,6 +112,8 @@ extension Home {
         var totalBolus: Decimal = 0
         var isLoopStatusPresented: Bool = false
         var isLegendPresented: Bool = false
+        var isAIPredictionPresented: Bool = false
+        var aiPrediction: ClosedLoopAIPrediction?
         var roundedTotalBolus: String = ""
         var selectedTab: Int = 0
         var waitForSuggestion: Bool = false
@@ -534,6 +538,35 @@ extension Home {
                     group.addTask {
                         self.iobService.updateIOB()
                     }
+                    group.addTask {
+                        let result = await self.aiPredictionService.refreshPrediction()
+                        await MainActor.run {
+                            self.aiPrediction = result
+                        }
+                    }
+                }
+            }
+        }
+
+        @MainActor func scheduleAIPredictionRefresh() {
+            guard resolver != nil else { return }
+            Task { [weak self] in
+                guard let self else { return }
+                let result = await self.aiPredictionService.refreshPrediction()
+                await MainActor.run { [weak self] in
+                    self?.aiPrediction = result
+                }
+            }
+        }
+
+        @MainActor func requestAppleHealthAndRefreshAI() {
+            guard resolver != nil else { return }
+            Task { [weak self] in
+                guard let self else { return }
+                _ = try? await self.healthKitManager.requestPermission()
+                let result = await self.aiPredictionService.refreshPrediction()
+                await MainActor.run { [weak self] in
+                    self?.aiPrediction = result
                 }
             }
         }

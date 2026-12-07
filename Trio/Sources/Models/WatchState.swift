@@ -54,6 +54,14 @@ struct WatchState: Hashable, Equatable, Sendable, Encodable, Decodable {
     var forecastConeMax: [Double] = []
     var forecastLines: [String: [Double]] = [:] // "iob" / "cob" / "uam" / "zt" -> values
 
+    var aiAnchorDate: Date? = nil
+    var aiForecastLine: [Double] = []
+    var aiPred30: Double? = nil
+    var aiPred60: Double? = nil
+    var aiConfidenceMargin: Double? = nil
+    var aiConfidenceLevel: String? = nil
+    var aiActivitySteps30m: Int = 0
+
     var snoozeUntilDate: Date = .distantPast
 
     static func == (lhs: WatchState, rhs: WatchState) -> Bool {
@@ -66,6 +74,14 @@ struct WatchState: Hashable, Equatable, Sendable, Encodable, Decodable {
             lhs.glucoseRangeTarget == rhs.glucoseRangeTarget &&
             lhs.glucoseColorScheme == rhs.glucoseColorScheme
         guard watchSensorIsEqual else { return false }
+        let aiIsEqual = lhs.aiAnchorDate == rhs.aiAnchorDate &&
+            lhs.aiForecastLine == rhs.aiForecastLine &&
+            lhs.aiPred30 == rhs.aiPred30 &&
+            lhs.aiPred60 == rhs.aiPred60 &&
+            lhs.aiConfidenceMargin == rhs.aiConfidenceMargin &&
+            lhs.aiConfidenceLevel == rhs.aiConfidenceLevel &&
+            lhs.aiActivitySteps30m == rhs.aiActivitySteps30m
+        guard aiIsEqual else { return false }
         return lhs.date == rhs.date &&
             lhs.currentGlucose == rhs.currentGlucose &&
             lhs.trend == rhs.trend &&
@@ -150,6 +166,13 @@ struct WatchState: Hashable, Equatable, Sendable, Encodable, Decodable {
         hasher.combine(forecastConeMin)
         hasher.combine(forecastConeMax)
         hasher.combine(forecastLines)
+        hasher.combine(aiAnchorDate)
+        hasher.combine(aiForecastLine)
+        hasher.combine(aiPred30)
+        hasher.combine(aiPred60)
+        hasher.combine(aiConfidenceMargin)
+        hasher.combine(aiConfidenceLevel)
+        hasher.combine(aiActivitySteps30m)
         hasher.combine(snoozeUntilDate)
     }
 }

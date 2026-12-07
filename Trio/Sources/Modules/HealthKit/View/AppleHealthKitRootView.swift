@@ -42,6 +42,39 @@ extension AppleHealthKit {
                     headerText: String(localized: "Apple Health Integration")
                 )
 
+                Section(
+                    header: Text("Activité Apple Watch & IA Boucle Fermée"),
+                    footer: Text("Utilisée pour ajuster la sensibilité et l'indice de confiance en temps réel (lecture seule).")
+                ) {
+                    HStack {
+                        Label("Pas (30m / 2h)", systemImage: "figure.walk")
+                        Spacer()
+                        Text("\(Int(state.activitySnapshot.stepsLast30Min)) / \(Int(state.activitySnapshot.stepsLast120Min))")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Label("Calories actives (1h)", systemImage: "flame.fill")
+                        Spacer()
+                        Text("\(Int(state.activitySnapshot.activeKcalLast60Min)) kcal")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Label("Fréquence cardiaque", systemImage: "heart.fill")
+                        Spacer()
+                        Text(state.activitySnapshot.latestHeartRateBPM.map { "\(Int($0.rounded())) bpm" } ?? "--")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    Button {
+                        state.requestAllPermissionsAndRefresh()
+                    } label: {
+                        Label("Autoriser et actualiser Apple Santé", systemImage: "arrow.clockwise")
+                    }
+                }
+                .listRowBackground(Color.chart)
+
                 if !state.needShowInformationTextForSetPermissions {
                     Section {
                         VStack {
