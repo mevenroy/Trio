@@ -8,6 +8,8 @@ final class CriticalAlertAudioPlayer {
     private var player: AVAudioPlayer?
     private var stopTimer: Timer?
     private var vibrationTimer: Timer?
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private var isAudioSessionActive = false
 
     private let vibrationInterval: TimeInterval = 2.0
     /// System volume floor for critical alarms. The alarm has to be audible
@@ -68,17 +70,19 @@ final class CriticalAlertAudioPlayer {
         }
 
         do {
+            backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "TrioCriticalAlertAudio") { [weak self] in
+                Task { @MainActor in self?.stop() }
+            }
+
             let session = AVAudioSession.sharedInstance()
             // .playback ignores the silent switch and Focus modes. Must be
-            // mixable: iOS refuses to activate a non-mixable session from
-            // the background (AVAudioSessionErrorCodeCannotInterruptOthers,
-            // 560557684 "Session activation failed"). .duckOthers +
-            // .mixWithOthers ducks/mixes our alarm over other audio instead
-            // of failing outright. Mixable .playback still plays at full
-            // volume when nothing else is active and still bypasses the
-            // silent switch.
-            try session.setCategory(.playback, mode: .default, options: [.duckOthers, .mixWithOthers])
+            // mixable (.mixWithOthers): iOS refuses to activate a non-mixable
+            // session from the background (AVAudioSessionErrorCodeCannotInterruptOthers,
+            // 560557684). Intentionally omit .duckOthers so iOS's mediaserverd
+            // never gets stuck lowering system-wide media volume after an alert.
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true, options: [])
+            isAudioSessionActive = true
             volumeBooster.boost(to: minimumSystemVolume)
 
             let p = try AVAudioPlayer(contentsOf: url)
@@ -87,7 +91,7 @@ final class CriticalAlertAudioPlayer {
             p.prepareToPlay()
             guard p.play() else {
                 error(.alerts, "Critical alert audio did not start for \(url.lastPathComponent)")
-                try? session.setActive(false, options: [.notifyOthersOnDeactivation])
+                deactivateSessionAndEndTask()
                 return
             }
             player = p
@@ -99,6 +103,7 @@ final class CriticalAlertAudioPlayer {
             )
         } catch let playbackError {
             error(.alerts, "Critical alert audio playback failed", error: playbackError)
+            deactivateSessionAndEndTask()
         }
     }
 
@@ -118,7 +123,9 @@ final class CriticalAlertAudioPlayer {
 
     /// Stop playback if any. Safe to call when not playing.
     func stop() {
-        guard player != nil || stopTimer != nil || vibrationTimer != nil else { return }
+        guard player != nil || stopTimer != nil || vibrationTimer != nil || isAudioSessionActive || backgroundTask != .invalid else {
+            return
+        }
         player?.stop()
         player = nil
         stopTimer?.invalidate()
@@ -126,8 +133,19 @@ final class CriticalAlertAudioPlayer {
         vibrationTimer?.invalidate()
         vibrationTimer = nil
         volumeBooster.restore()
-        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        deactivateSessionAndEndTask()
         debug(.alerts, "Critical alert audio stopped")
+    }
+
+    private func deactivateSessionAndEndTask() {
+        if isAudioSessionActive {
+            try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+            isAudioSessionActive = false
+        }
+        if backgroundTask != .invalid {
+            UIApplication.shared.endBackgroundTask(backgroundTask)
+            backgroundTask = .invalid
+        }
     }
 }
 
