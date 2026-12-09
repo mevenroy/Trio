@@ -156,7 +156,7 @@ struct GlucoseTrendView: View {
                 case "low": .red
                 default: .cyan
                 }
-                let isMmol = state.units == .mmolL || state.glucoseRange.isMmol
+                let isMmol = state.glucoseRange.isMmol
                 let predText = isMmol ? String(format: "%.1f", aiPred) : "\(Int(aiPred.rounded()))"
                 let marginText = state.aiConfidenceMargin.map {
                     isMmol ? String(format: "±%.1f", $0) : "±\(Int($0.rounded()))"
