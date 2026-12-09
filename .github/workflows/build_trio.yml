@@ -12,23 +12,20 @@ env:
 jobs:
   build:
     name: Build Trio Unsigned
-    runs-on: xcode-27
+    runs-on: macos-26
     permissions:
       contents: read
     steps:
       - name: Select Xcode version
         run: |
-          for candidate in \
-            "/Applications/Xcode_26.5.app/Contents/Developer" \
-            "/Applications/Xcode_26.3.app/Contents/Developer" \
-            "/Applications/Xcode_26.2.app/Contents/Developer" \
-            "/Applications/Xcode_27.0.app/Contents/Developer"
-          do
-            if [ -d "$candidate" ]; then
-              sudo xcode-select --switch "$candidate"
-              break
-            fi
-          done
+          if [ -d "/Applications/Xcode_26.5.app/Contents/Developer" ]; then
+            sudo xcode-select --switch /Applications/Xcode_26.5.app/Contents/Developer
+          elif [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            sudo xcode-select --switch /Applications/Xcode_26.6.app/Contents/Developer
+          else
+            XCODE_APP=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+            sudo xcode-select --switch "$XCODE_APP/Contents/Developer"
+          fi
           xcodebuild -version
 
       - name: Checkout Repo for building
@@ -58,10 +55,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build_output
-          key: ${{ runner.os }}-xcode27-dev-trio-build-${{ github.ref_name }}-${{ github.sha }}
+          key: ${{ runner.os }}-macos26-xcode26-dev-trio-build-${{ github.ref_name }}-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-xcode27-dev-trio-build-${{ github.ref_name }}-
-            ${{ runner.os }}-xcode27-dev-trio-build-
+            ${{ runner.os }}-macos26-xcode26-dev-trio-build-${{ github.ref_name }}-
+            ${{ runner.os }}-macos26-xcode26-dev-trio-build-
 
       - name: Build Trio Workspace
         run: |
