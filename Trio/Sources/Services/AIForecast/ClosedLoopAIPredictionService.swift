@@ -76,14 +76,30 @@ protocol ClosedLoopAIPredictionService: AnyObject {
     func refreshPrediction() async -> ClosedLoopAIPrediction?
 }
 
-final class BaseClosedLoopAIPredictionService: ClosedLoopAIPredictionService, Injectable {
+private actor PredictionRefreshCoordinator {
+    private var inFlightTask: Task<ClosedLoopAIPrediction?, Never>?
+
+    func coalesce(_ operation: @escaping @Sendable () async -> ClosedLoopAIPrediction?) async -> ClosedLoopAIPrediction? {
+        if let current = inFlightTask, !current.isCancelled {
+            return await current.value
+        }
+        let task = Task {
+            await operation()
+        }
+        inFlightTask = task
+        let result = await task.value
+        inFlightTask = nil
+        return result
+    }
+}
+
+final class BaseClosedLoopAIPredictionService: ClosedLoopAIPredictionService, Injectable, @unchecked Sendable {
     @Injected() private var settingsManager: SettingsManager!
     @Injected() private var fileStorage: FileStorage!
     @Injected() private var healthKitManager: HealthKitManager!
 
     private let subject = CurrentValueSubject<ClosedLoopAIPrediction?, Never>(nil)
-    private let refreshLock = NSLock()
-    private var inFlightTask: Task<ClosedLoopAIPrediction?, Never>?
+    private let coordinator = PredictionRefreshCoordinator()
 
     var latestPredictionPublisher: AnyPublisher<ClosedLoopAIPrediction?, Never> {
         subject.eraseToAnyPublisher()
@@ -99,26 +115,10 @@ final class BaseClosedLoopAIPredictionService: ClosedLoopAIPredictionService, In
 
     @discardableResult
     func refreshPrediction() async -> ClosedLoopAIPrediction? {
-        refreshLock.lock()
-        let existingOrNewTask: Task<ClosedLoopAIPrediction?, Never>
-        if let current = inFlightTask, !current.isCancelled {
-            existingOrNewTask = current
-        } else {
-            let newTask = Task { [weak self] () -> ClosedLoopAIPrediction? in
-                guard let self else { return nil }
-                return await self.computePrediction()
-            }
-            inFlightTask = newTask
-            existingOrNewTask = newTask
+        let result = await coordinator.coalesce { [weak self] in
+            guard let self else { return nil }
+            return await self.computePrediction()
         }
-        refreshLock.unlock()
-
-        let result = await existingOrNewTask.value
-
-        refreshLock.lock()
-        inFlightTask = nil
-        refreshLock.unlock()
-
         if let result {
             subject.send(result)
         }
@@ -135,10 +135,10 @@ final class BaseClosedLoopAIPredictionService: ClosedLoopAIPredictionService, In
         let smbDeliveryRatio = min(max((preferences.smbDeliveryRatio as NSDecimalNumber).doubleValue, 0.1), 1.0)
         let maxBolus = ((settingsManager?.pumpSettings.maxBolus ?? 10) as NSDecimalNumber).doubleValue
 
-        let basalProfile = await fileStorage.retrieveAsync(
+        let basalProfile: [BasalProfileEntry] = await fileStorage.retrieveAsync(
             OpenAPS.Settings.basalProfile,
             as: [BasalProfileEntry].self
-        ) ?? [BasalProfileEntry](from: OpenAPS.defaults(for: OpenAPS.Settings.basalProfile))
+        ) ?? [BasalProfileEntry](from: OpenAPS.defaults(for: OpenAPS.Settings.basalProfile)) ?? []
 
         async let activityFuture = healthKitManager.fetchActivitySnapshot()
         async let coreDataInputFuture = fetchCoreDataInputs(now: now, basalProfile: basalProfile)
@@ -192,11 +192,11 @@ final class BaseClosedLoopAIPredictionService: ClosedLoopAIPredictionService, In
         let acc30Sm = (ema[24] - ema[18]) - (ema[18] - ema[12])
         let std60m = populationStd(Array(seq[12 ... 24]))
 
-        let schedBasal = inputs.scheduledBasalUhr
-        let bol120 = inputs.boluses
+        let schedBasal: Double = inputs.scheduledBasalUhr
+        let bol120: Double = inputs.boluses
             .filter { $0.ts > ts - 7200.0 && $0.ts <= ts }
             .reduce(0.0) { $0 + $1.amount }
-        let bas120 = integrateBasal(
+        let bas120: Double = integrateBasal(
             from: ts - 7200.0,
             to: ts,
             tempBasals: inputs.tempBasals,
@@ -207,15 +207,14 @@ final class BaseClosedLoopAIPredictionService: ClosedLoopAIPredictionService, In
         let calendar = Calendar.current
         let comps = calendar.dateComponents([.hour, .minute], from: inputs.anchorDate)
         let minuteOfDay = Double((comps.hour ?? 0) * 60 + (comps.minute ?? 0))
-        let r1 = 2.0 * Double.pi * minuteOfDay / 1440.0
-        let r2 = 4.0 * Double.pi * minuteOfDay / 1440.0
+        let r1: Double = 2.0 * Double.pi * minuteOfDay / 1440.0
+        let r2: Double = 4.0 * Double.pi * minuteOfDay / 1440.0
 
         var features = [Double]()
         features.reserveCapacity(37)
-        features.append(contentsOf: [bg0, bgSmoothed, noise0, bg0 - mean24h, std24h, bg0 - bg24hAgo])
-        features.append(contentsOf: lagsRel)
-        features.append(contentsOf: [v5Sm, v15Sm, v30Sm, v60Sm, acc15Sm, acc30Sm, std60m])
-        features.append(contentsOf: [
+        let block1: [Double] = [bg0, bgSmoothed, noise0, bg0 - mean24h, std24h, bg0 - bg24hAgo]
+        let block2: [Double] = [v5Sm, v15Sm, v30Sm, v60Sm, acc15Sm, acc30Sm, std60m]
+        let block3: [Double] = [
             inputs.iob,
             inputs.cob,
             inputs.isf,
@@ -225,9 +224,15 @@ final class BaseClosedLoopAIPredictionService: ClosedLoopAIPredictionService, In
             schedBasal,
             bol120,
             bas120
-        ])
-        features.append(contentsOf: [abs30, abs60, abs120])
-        features.append(contentsOf: [sin(r1), cos(r1), sin(r2), cos(r2)])
+        ]
+        let block4: [Double] = [abs30, abs60, abs120]
+        let block5: [Double] = [sin(r1), cos(r1), sin(r2), cos(r2)]
+        features.append(contentsOf: block1)
+        features.append(contentsOf: lagsRel)
+        features.append(contentsOf: block2)
+        features.append(contentsOf: block3)
+        features.append(contentsOf: block4)
+        features.append(contentsOf: block5)
 
         let rawModel = ClosedLoopAIWeights.predict(features: features)
         let horizons = ClosedLoopAIWeights.horizonsMinutes // [15, 30, 45, 60, 90, 120]
