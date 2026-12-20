@@ -1,5 +1,6 @@
 import SwiftUI
 import Swinject
+import UniformTypeIdentifiers
 
 extension SettingsExport {
     struct RootView: BaseView {
@@ -10,6 +11,10 @@ extension SettingsExport {
         @State private var showExportError = false
         @State private var exportErrorMessage = ""
         @State private var exportedFileURL: URL?
+        @State private var showImportPicker = false
+        @State private var showImportAlert = false
+        @State private var importAlertTitle = ""
+        @State private var importAlertMessage = ""
 
         @Environment(\.colorScheme) var colorScheme
         @Environment(AppState.self) var appState
@@ -185,6 +190,28 @@ extension SettingsExport {
                     .tint(.white)
                 }
                 .listRowBackground(state.isExporting ? Color(.systemGray4) : Color(.systemGreen))
+
+                Section(
+                    header: Text("Restaurer une sauvegarde"),
+                    footer: Text("Importe tes réglages Trio, préférences algorithme, limites pompe et profils (Basal, ISF, CR, Cibles) depuis un fichier TrioFullBackup_*.json.")
+                ) {
+                    Button {
+                        showImportPicker = true
+                    } label: {
+                        if state.isImporting {
+                            HStack {
+                                ProgressView().padding(.trailing, 10)
+                                Text("Import en cours...")
+                            }
+                        } else {
+                            Label("Importer une sauvegarde complète (JSON)", systemImage: "square.and.arrow.down.on.square")
+                        }
+                    }
+                    .disabled(state.isImporting || state.isExporting)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .tint(.white)
+                }
+                .listRowBackground(state.isImporting ? Color(.systemGray4) : Color(.systemOrange))
             }
             .listSectionSpacing(sectionSpacing)
             .scrollContentBackground(.hidden).background(appState.trioBackgroundColor(for: colorScheme))
@@ -225,6 +252,36 @@ extension SettingsExport {
                 Button("OK", role: .cancel) {}
             } message: {
                 Text(exportErrorMessage)
+            }
+            .fileImporter(
+                isPresented: $showImportPicker,
+                allowedContentTypes: [.json],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case let .success(urls):
+                    guard let fileURL = urls.first else { return }
+                    Task {
+                        switch await state.importFullAccountBackup(from: fileURL) {
+                        case let .success(summary):
+                            importAlertTitle = "Restauration réussie"
+                            importAlertMessage = summary
+                        case let .failure(error):
+                            importAlertTitle = "Erreur d'importation"
+                            importAlertMessage = error.localizedDescription
+                        }
+                        showImportAlert = true
+                    }
+                case let .failure(error):
+                    importAlertTitle = "Erreur d'importation"
+                    importAlertMessage = error.localizedDescription
+                    showImportAlert = true
+                }
+            }
+            .alert(importAlertTitle, isPresented: $showImportAlert) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(importAlertMessage)
             }
         }
     }

@@ -50,6 +50,7 @@ extension SettingsExport {
         // Published state for UI binding
         @Published var selectedCategories: Set<ExportCategory> = Set(ExportCategory.allCases)
         @Published var isExporting: Bool = false
+        @Published var isImporting: Bool = false
 
         enum ExportError: LocalizedError {
             case documentsDirectoryNotFound
@@ -66,6 +67,142 @@ extension SettingsExport {
                     return String(localized: "Export failed: \(message)")
                 }
             }
+        }
+
+        // MARK: - Full JSON Backup Import
+
+        func importFullAccountBackup(from url: URL) async -> Result<String, Error> {
+            await MainActor.run { isImporting = true }
+            defer { Task { @MainActor in isImporting = false } }
+
+            let didAccess = url.startAccessingSecurityScopedResource()
+            defer {
+                if didAccess {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
+
+            do {
+                let rawData = try Data(contentsOf: url)
+                guard let root = try JSONSerialization.jsonObject(with: rawData, options: [.fragmentsAllowed]) as? [String: Any] else {
+                    return .failure(NSError(
+                        domain: "TrioBackupImport",
+                        code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "Fichier JSON invalide."]
+                    ))
+                }
+
+                guard root["trioSettings"] != nil || root["preferences"] != nil || root["therapyProfiles"] != nil else {
+                    return .failure(NSError(
+                        domain: "TrioBackupImport",
+                        code: 2,
+                        userInfo: [NSLocalizedDescriptionKey: "Ce fichier n'est pas une sauvegarde Trio complète."]
+                    ))
+                }
+
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                var restoredParts: [String] = []
+
+                if let trioObj = root["trioSettings"],
+                   let trioData = try? JSONSerialization.data(withJSONObject: trioObj),
+                   let decodedTrio = try? decoder.decode(TrioSettings.self, from: trioData)
+                {
+                    await MainActor.run {
+                        settingsManager.settings = decodedTrio
+                    }
+                    restoredParts.append("Réglages Trio")
+                }
+
+                if let prefsObj = root["preferences"],
+                   let prefsData = try? JSONSerialization.data(withJSONObject: prefsObj),
+                   let decodedPrefs = try? decoder.decode(Preferences.self, from: prefsData)
+                {
+                    await MainActor.run {
+                        settingsManager.preferences = decodedPrefs
+                    }
+                    restoredParts.append("Préférences Algo")
+                }
+
+                if let pumpObj = root["pumpSettings"],
+                   let pumpData = try? JSONSerialization.data(withJSONObject: pumpObj),
+                   let decodedPump = try? decoder.decode(PumpSettings.self, from: pumpData)
+                {
+                    await storage.saveAsync(decodedPump, as: OpenAPS.Settings.settings)
+                    restoredParts.append("Limites Pompe")
+                }
+
+                let profiles = root["therapyProfiles"] as? [String: Any] ?? [:]
+                let docs = root["documentsFiles"] as? [String: Any] ?? [:]
+
+                let basalRaw = profiles["basalProfile"] ?? docs["private/settings/basal_profile.json"]
+                if let basalRaw,
+                   let basalData = try? JSONSerialization.data(withJSONObject: Self.normalizeBackupNumbers(basalRaw)),
+                   let decodedBasal = try? decoder.decode([BasalProfileEntry].self, from: basalData)
+                {
+                    await storage.saveAsync(decodedBasal, as: OpenAPS.Settings.basalProfile)
+                    restoredParts.append("Basal (\(decodedBasal.count) plages)")
+                }
+
+                let isfRaw = profiles["insulinSensitivities"] ?? docs["private/settings/insulin_sensitivities.json"]
+                if let isfRaw,
+                   let isfData = try? JSONSerialization.data(withJSONObject: Self.normalizeBackupNumbers(isfRaw)),
+                   let decodedISF = try? decoder.decode(InsulinSensitivities.self, from: isfData)
+                {
+                    await storage.saveAsync(decodedISF, as: OpenAPS.Settings.insulinSensitivities)
+                    restoredParts.append("ISF")
+                }
+
+                let crRaw = profiles["carbRatios"] ?? docs["private/settings/carb_ratios.json"]
+                if let crRaw,
+                   let crData = try? JSONSerialization.data(withJSONObject: Self.normalizeBackupNumbers(crRaw)),
+                   let decodedCR = try? decoder.decode(CarbRatios.self, from: crData)
+                {
+                    await storage.saveAsync(decodedCR, as: OpenAPS.Settings.carbRatios)
+                    restoredParts.append("Ratios CR")
+                }
+
+                let targetsRaw = profiles["bgTargets"] ?? docs["private/settings/bg_targets.json"]
+                if let targetsRaw,
+                   let targetsData = try? JSONSerialization.data(withJSONObject: Self.normalizeBackupNumbers(targetsRaw)),
+                   let decodedTargets = try? decoder.decode(BGTargets.self, from: targetsData)
+                {
+                    await storage.saveAsync(decodedTargets, as: OpenAPS.Settings.bgTargets)
+                    restoredParts.append("Cibles")
+                }
+
+                if restoredParts.isEmpty {
+                    return .failure(NSError(
+                        domain: "TrioBackupImport",
+                        code: 3,
+                        userInfo: [NSLocalizedDescriptionKey: "Aucune section compatible trouvée dans ce fichier."]
+                    ))
+                }
+
+                let summary = "Restauré avec succès : " + restoredParts.joined(separator: ", ") + ". Redémarre Trio pour tout rafraîchir."
+                return .success(summary)
+            } catch {
+                return .failure(error)
+            }
+        }
+
+        /// Fixes legacy exports where integer 0 in `minutes` / `offset` was serialized as `false`.
+        private static func normalizeBackupNumbers(_ value: Any) -> Any {
+            if let array = value as? [Any] {
+                return array.map { normalizeBackupNumbers($0) }
+            }
+            if let dict = value as? [String: Any] {
+                var out: [String: Any] = [:]
+                for (k, v) in dict {
+                    if (k == "minutes" || k == "offset"), let b = v as? Bool, b == false {
+                        out[k] = 0
+                    } else {
+                        out[k] = normalizeBackupNumbers(v)
+                    }
+                }
+                return out
+            }
+            return value
         }
 
         /// Exports selected Trio settings to a CSV file
@@ -1575,8 +1712,6 @@ extension SettingsExport {
                 return NSNull()
             case let str as String:
                 return str
-            case let bool as Bool:
-                return bool
             case let decimal as Decimal:
                 return NSDecimalNumber(decimal: decimal).doubleValue.isFinite ? NSDecimalNumber(decimal: decimal) : NSNull()
             case let num as NSNumber:
@@ -1584,6 +1719,8 @@ extension SettingsExport {
                     return num.boolValue
                 }
                 return num.doubleValue.isFinite ? num : num.stringValue
+            case let bool as Bool:
+                return bool
             case let date as Date:
                 return makeISOFormatter().string(from: date)
             case let data as Data:
