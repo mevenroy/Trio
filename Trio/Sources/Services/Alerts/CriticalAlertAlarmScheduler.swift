@@ -37,26 +37,14 @@ final class CriticalAlertAlarmScheduler {
     /// True only if AlarmKit is available (iOS 26+) AND the user authorized it.
     /// When false, callers should use the `CriticalAlertAudioPlayer` fallback.
     var isAuthorizedAndAvailable: Bool {
-        guard #available(iOS 26, *) else { return false }
-        #if canImport(AlarmKit)
-            return AlarmManager.shared.authorizationState == .authorized
-        #else
-            return false
-        #endif
+        // Disabled intentionally to prevent AlarmKit / system audio routing conflicts on iOS 27.
+        false
     }
 
     /// Request AlarmKit authorization if it hasn't been decided yet. No-op
     /// below iOS 26 or once already granted/denied.
     static func requestAuthorization() async {
-        guard #available(iOS 26, *) else { return }
-        #if canImport(AlarmKit)
-            guard AlarmManager.shared.authorizationState == .notDetermined else { return }
-            do {
-                _ = try await AlarmManager.shared.requestAuthorization()
-            } catch let authorizationError {
-                warning(.alerts, "AlarmKit authorization request failed", error: authorizationError)
-            }
-        #endif
+        // Disabled intentionally.
     }
 
     /// AlarmKit fixed alarms ring at a future wall-clock moment; a now/past
@@ -68,62 +56,9 @@ final class CriticalAlertAlarmScheduler {
     /// fallback. `onScheduleFailure` runs if the async schedule throws, so the
     /// caller can still play the fallback rather than leaving the alert silent.
     @discardableResult func scheduleAlarm(for alert: Alert, onScheduleFailure: @escaping () -> Void) -> Bool {
-        guard #available(iOS 26, *), isAuthorizedAndAvailable else { return false }
-        #if canImport(AlarmKit)
-            cancelAlarm(for: alert.identifier)
-
-            let stopButton = AlarmButton(
-                text: LocalizedStringResource(stringLiteral: String(localized: "Stop")),
-                textColor: .white,
-                systemImageName: "stop.circle"
-            )
-            let presentation = AlarmPresentation(
-                alert: AlarmPresentation.Alert(
-                    title: LocalizedStringResource(stringLiteral: alert.backgroundContent.title),
-                    stopButton: stopButton
-                )
-            )
-            let attributes = AlarmAttributes<EmptyAlarmMetadata>(presentation: presentation, tintColor: .red)
-
-            // Alert-only (no countdownDuration) so no Widget Extension / Live
-            // Activity is required. `AlertSound.named` resolves the same way
-            // `UNNotificationSoundName` does — main bundle root or
-            // Library/Sounds — which is where Trio's tones now live.
-            let sound: AlertConfiguration.AlertSound = alert.sound?.filename
-                .map { .named($0) } ?? .default
-            let configuration = AlarmManager.AlarmConfiguration<EmptyAlarmMetadata>.alarm(
-                schedule: .fixed(Date().addingTimeInterval(Self.immediateFireDelay)),
-                attributes: attributes,
-                stopIntent: StopCriticalAlertIntent(identifier: alert.identifier),
-                sound: sound
-            )
-
-            let id = Self.alarmID(for: alert.identifier)
-            let identifier = alert.identifier
-            // AlarmKit rings until stopped, so end it after the same burst the
-            // in-app player would play. Best-effort: if iOS suspends Trio, it
-            // stops on Trio's next wake (the next CGM reading at the latest).
-            let burst = alert.sound?.filename
-                .map(CriticalAlertAudioPlayer.burstDuration(forSoundNamed:)) ?? CriticalAlertAudioPlayer.minBurstDuration
-            Task {
-                do {
-                    _ = try await AlarmManager.shared.schedule(id: id, configuration: configuration)
-                    info(.alerts, "AlarmKit alarm scheduled for \(identifier.value)")
-                    try? await Task.sleep(for: .seconds(Self.immediateFireDelay + burst))
-                    stopIfAlerting(id: id, identifier: identifier)
-                } catch let scheduleError {
-                    warning(
-                        .alerts,
-                        "Scheduling AlarmKit alarm for \(identifier.value) failed, falling back to audio",
-                        error: scheduleError
-                    )
-                    onScheduleFailure()
-                }
-            }
-            return true
-        #else
-            return false
-        #endif
+        _ = alert
+        _ = onScheduleFailure
+        return false
     }
 
     @available(iOS 26, *) private func stopIfAlerting(id: UUID, identifier: Alert.Identifier) {

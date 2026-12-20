@@ -57,54 +57,10 @@ final class CriticalAlertAudioPlayer {
     /// `.playback` audio session gives the app a privileged background state
     /// so the alarm plays even if the user has the screen locked.
     func play(soundNamed soundName: String = "critical.caf") {
-        stop()
-
-        startVibration()
-        // Bounds vibration if the audio setup below fails; re-armed to the
-        // sound's burst length once it is known.
-        scheduleStop(after: Self.minBurstDuration)
-
-        guard let url = Self.soundURL(named: soundName) else {
-            error(.alerts, "Critical alert sound \(soundName) and fallback sound missing, audio fallback unavailable")
-            return
-        }
-
-        do {
-            backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "TrioCriticalAlertAudio") { [weak self] in
-                Task { @MainActor in self?.stop() }
-            }
-
-            let session = AVAudioSession.sharedInstance()
-            // .playback ignores the silent switch and Focus modes. Must be
-            // mixable (.mixWithOthers): iOS refuses to activate a non-mixable
-            // session from the background (AVAudioSessionErrorCodeCannotInterruptOthers,
-            // 560557684). Intentionally omit .duckOthers so iOS's mediaserverd
-            // never gets stuck lowering system-wide media volume after an alert.
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try session.setActive(true, options: [])
-            isAudioSessionActive = true
-            volumeBooster.boost(to: minimumSystemVolume)
-
-            let p = try AVAudioPlayer(contentsOf: url)
-            p.numberOfLoops = -1
-            p.volume = 1.0
-            p.prepareToPlay()
-            guard p.play() else {
-                error(.alerts, "Critical alert audio did not start for \(url.lastPathComponent)")
-                deactivateSessionAndEndTask()
-                return
-            }
-            player = p
-            let burst = Self.burstDuration(forSoundOfDuration: p.duration)
-            scheduleStop(after: burst)
-            info(
-                .alerts,
-                "Critical alert audio started, sound length \(String(format: "%.2f", p.duration)) s, burst \(String(format: "%.2f", burst)) s"
-            )
-        } catch let playbackError {
-            error(.alerts, "Critical alert audio playback failed", error: playbackError)
-            deactivateSessionAndEndTask()
-        }
+        // Disabled intentionally to avoid AVAudioSession / MPVolumeView interference
+        // with iOS system media volume (mediaserverd ducking bug on iOS 27).
+        // Standard UNUserNotification alerts remain active.
+        debug(.alerts, "Critical alert in-process audio fallback disabled for \(soundName)")
     }
 
     private func scheduleStop(after interval: TimeInterval) {
@@ -171,18 +127,8 @@ final class CriticalAlertAudioPlayer {
     private var generation = 0
 
     func boost(to target: Float) {
-        guard let window = Self.activeWindow() else { return }
-        attach(to: window)
-        generation &+= 1
-        let gen = generation
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-            guard let self, gen == self.generation, let slider = self.slider() else { return }
-            let current = slider.value
-            guard current < target else { return }
-            self.savedVolume = current
-            self.targetVolume = target
-            slider.setValue(target, animated: false)
-        }
+        // Disabled intentionally: do not attach hidden MPVolumeView to UIWindow.
+        _ = target
     }
 
     func restore() {
