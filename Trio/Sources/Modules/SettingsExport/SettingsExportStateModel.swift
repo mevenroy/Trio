@@ -171,6 +171,80 @@ extension SettingsExport {
                     restoredParts.append("Cibles")
                 }
 
+                // 4. Alert Settings (Glucose + Device Alerts)
+                if let alertDict = root["alertSettings"] as? [String: Any] {
+                    var alertsRestored = 0
+                    if let gaRaw = alertDict["glucoseAlerts"],
+                       let gaData = try? JSONSerialization.data(withJSONObject: gaRaw),
+                       let decodedGA = try? decoder.decode([GlucoseAlert].self, from: gaData)
+                    {
+                        await MainActor.run {
+                            GlucoseAlertsStore.shared.alerts = decodedGA
+                        }
+                        alertsRestored += decodedGA.count
+                    }
+                    if let gacRaw = alertDict["glucoseAlertConfiguration"],
+                       let gacData = try? JSONSerialization.data(withJSONObject: gacRaw),
+                       let decodedGAC = try? decoder.decode(GlucoseAlertConfiguration.self, from: gacData)
+                    {
+                        await MainActor.run {
+                            GlucoseAlertsStore.shared.configuration = decodedGAC
+                        }
+                    }
+                    if let dacRaw = alertDict["deviceAlertSeverityConfigs"],
+                       let dacData = try? JSONSerialization.data(withJSONObject: dacRaw),
+                       let decodedDAC = try? decoder.decode([DeviceAlertSeverityConfig].self, from: dacData)
+                    {
+                        await MainActor.run {
+                            DeviceAlertsStore.shared.configs = decodedDAC
+                        }
+                    }
+                    if let snoozeRaw = alertDict["deviceAlertTierSnoozes"],
+                       let snoozeData = try? JSONSerialization.data(withJSONObject: snoozeRaw),
+                       let decodedSnooze = try? decoder.decode([String: Date].self, from: snoozeData)
+                    {
+                        await MainActor.run {
+                            DeviceAlertsStore.shared.tierSnoozes = decodedSnooze
+                        }
+                    }
+                    if alertsRestored > 0 {
+                        restoredParts.append("Alertes (\(alertsRestored))")
+                    }
+                }
+
+                // 5. OpenAPS / Trio Documents JSON files (monitor, settings, freeaps, etc.)
+                if !docs.isEmpty,
+                   let documentsDirectory = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first
+                {
+                    var filesRestored = 0
+                    for (relativePath, value) in docs {
+                        let lower = relativePath.lowercased()
+                        guard lower.hasSuffix(".json") else { continue }
+                        if lower.contains("telemetry") || lower.contains("crashlytics") { continue }
+                        let destURL = documentsDirectory.appendingPathComponent(relativePath)
+                        let parentDir = destURL.deletingLastPathComponent()
+                        try? fileManager.createDirectory(at: parentDir, withIntermediateDirectories: true)
+                        let normalized = Self.normalizeBackupNumbers(value)
+                        if JSONSerialization.isValidJSONObject(normalized),
+                           let data = try? JSONSerialization.data(withJSONObject: normalized, options: [.prettyPrinted])
+                        {
+                            try? data.write(to: destURL, options: .atomic)
+                            filesRestored += 1
+                        }
+                    }
+                    if filesRestored > 0 {
+                        restoredParts.append("Fichiers OpenAPS (\(filesRestored))")
+                    }
+                }
+
+                // 6. Complete CoreData Restore (all entities, attributes & to-one relationships)
+                if let coreDataDict = root["coreData"] as? [String: [[String: Any]]] {
+                    let restoredRows = try await Self.restoreCoreDataSnapshot(coreDataDict)
+                    if restoredRows > 0 {
+                        restoredParts.append("Base CoreData (\(restoredRows) lignes)")
+                    }
+                }
+
                 if restoredParts.isEmpty {
                     return .failure(NSError(
                         domain: "TrioBackupImport",
@@ -183,6 +257,156 @@ extension SettingsExport {
                 return .success(summary)
             } catch {
                 return .failure(error)
+            }
+        }
+
+        private static func restoreCoreDataSnapshot(_ snapshot: [String: [[String: Any]]]) async throws -> Int {
+            let container = CoreDataStack.shared.persistentContainer
+            let modelEntities = container.managedObjectModel.entitiesByName
+            let bgContext = CoreDataStack.shared.newTaskContext()
+            bgContext.name = "SettingsExport.restoreCoreData"
+            bgContext.undoManager = nil
+            bgContext.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
+
+            return try await bgContext.perform {
+                let isoWithFrac = makeISOFormatter()
+                let isoBasic = ISO8601DateFormatter()
+                isoBasic.formatOptions = [.withInternetDateTime]
+
+                let entitiesToRestore = snapshot.keys.filter { entityName in
+                    guard let rows = snapshot[entityName], !rows.isEmpty else { return false }
+                    return modelEntities[entityName] != nil
+                }.sorted()
+
+                guard !entitiesToRestore.isEmpty else { return 0 }
+
+                // Delete existing objects for entities present in the backup so there are no duplicates
+                for entityName in entitiesToRestore {
+                    let fetchReq = NSFetchRequest<NSFetchRequestResult>(entityName: entityName)
+                    let batchDelete = NSBatchDeleteRequest(fetchRequest: fetchReq)
+                    _ = try? bgContext.execute(batchDelete)
+                }
+
+                var objectIDMap: [String: NSManagedObject] = [:]
+                var pendingLinks: [(object: NSManagedObject, relName: String, targetOldID: String)] = []
+                var totalInserted = 0
+
+                // Pass 1: create managed objects & assign typed attributes
+                for entityName in entitiesToRestore {
+                    guard let entity = modelEntities[entityName],
+                          let rows = snapshot[entityName]
+                    else { continue }
+
+                    let attrs = entity.attributesByName
+                    let toOneRels = entity.relationshipsByName.filter { !$0.value.isToMany }
+
+                    autoreleasepool {
+                        for row in rows {
+                            let obj = NSEntityDescription.insertNewObject(forEntityName: entityName, into: bgContext)
+                            if let oldID = row["_objectID"] as? String {
+                                objectIDMap[oldID] = obj
+                            }
+
+                            for (attrName, attrDesc) in attrs {
+                                guard let rawVal = row[attrName], !(rawVal is NSNull) else { continue }
+                                if let converted = coerceCoreDataValue(
+                                    rawVal,
+                                    type: attrDesc.attributeType,
+                                    isoWithFrac: isoWithFrac,
+                                    isoBasic: isoBasic
+                                ) {
+                                    obj.setValue(converted, forKey: attrName)
+                                }
+                            }
+
+                            for (relName, _) in toOneRels {
+                                if let targetID = row[relName + "_objectID"] as? String {
+                                    pendingLinks.append((object: obj, relName: relName, targetOldID: targetID))
+                                }
+                            }
+
+                            totalInserted += 1
+                        }
+                    }
+                }
+
+                // Pass 2: reconnect all to-one relationships (inverse to-many populate automatically)
+                for link in pendingLinks {
+                    if let targetObj = objectIDMap[link.targetOldID] {
+                        link.object.setValue(targetObj, forKey: link.relName)
+                    }
+                }
+
+                if bgContext.hasChanges {
+                    try bgContext.save()
+                }
+                bgContext.reset()
+                return totalInserted
+            }
+        }
+
+        private static func coerceCoreDataValue(
+            _ raw: Any,
+            type: NSAttributeType,
+            isoWithFrac: ISO8601DateFormatter,
+            isoBasic: ISO8601DateFormatter
+        ) -> Any? {
+            switch type {
+            case .stringAttributeType:
+                return raw as? String ?? String(describing: raw)
+            case .booleanAttributeType:
+                if let b = raw as? Bool { return b }
+                if let n = raw as? NSNumber { return n.boolValue }
+                return nil
+            case .integer16AttributeType:
+                if let b = raw as? Bool { return Int16(b ? 1 : 0) }
+                if let n = raw as? NSNumber { return n.int16Value }
+                if let s = raw as? String, let v = Int16(s) { return v }
+                return nil
+            case .integer32AttributeType:
+                if let b = raw as? Bool { return Int32(b ? 1 : 0) }
+                if let n = raw as? NSNumber { return n.int32Value }
+                if let s = raw as? String, let v = Int32(s) { return v }
+                return nil
+            case .integer64AttributeType:
+                if let b = raw as? Bool { return Int64(b ? 1 : 0) }
+                if let n = raw as? NSNumber { return n.int64Value }
+                if let s = raw as? String, let v = Int64(s) { return v }
+                return nil
+            case .doubleAttributeType:
+                if let b = raw as? Bool { return b ? 1.0 : 0.0 }
+                if let n = raw as? NSNumber { return n.doubleValue }
+                if let s = raw as? String, let v = Double(s) { return v }
+                return nil
+            case .floatAttributeType:
+                if let b = raw as? Bool { return Float(b ? 1.0 : 0.0) }
+                if let n = raw as? NSNumber { return n.floatValue }
+                if let s = raw as? String, let v = Float(s) { return v }
+                return nil
+            case .decimalAttributeType:
+                if let b = raw as? Bool { return NSDecimalNumber(value: b ? 1 : 0) }
+                if let n = raw as? NSNumber { return NSDecimalNumber(decimal: n.decimalValue) }
+                if let s = raw as? String { return NSDecimalNumber(string: s) }
+                return nil
+            case .dateAttributeType:
+                if let s = raw as? String {
+                    return isoWithFrac.date(from: s) ?? isoBasic.date(from: s)
+                }
+                if let n = raw as? NSNumber {
+                    return Date(timeIntervalSince1970: n.doubleValue)
+                }
+                return nil
+            case .UUIDAttributeType:
+                if let s = raw as? String { return UUID(uuidString: s) }
+                return nil
+            case .URIAttributeType:
+                if let s = raw as? String { return URL(string: s) }
+                return nil
+            case .binaryDataAttributeType:
+                if let s = raw as? String { return Data(base64Encoded: s) }
+                return nil
+            default:
+                return nil
             }
         }
 

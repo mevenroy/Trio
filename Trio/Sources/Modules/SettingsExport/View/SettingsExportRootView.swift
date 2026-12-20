@@ -193,7 +193,7 @@ extension SettingsExport {
 
                 Section(
                     header: Text("Restaurer une sauvegarde"),
-                    footer: Text("Importe tes réglages Trio, préférences algorithme, limites pompe et profils (Basal, ISF, CR, Cibles) depuis un fichier TrioFullBackup_*.json.")
+                    footer: Text("Importe l'intégralité du fichier TrioFullBackup_*.json : réglages Trio, algo, limites pompe, profils (Basal, ISF, CR, Cibles), alertes, fichiers OpenAPS et toute la base CoreData (glycémies, bolus, basaux, glucides, décisions).")
                 ) {
                     Button {
                         showImportPicker = true
